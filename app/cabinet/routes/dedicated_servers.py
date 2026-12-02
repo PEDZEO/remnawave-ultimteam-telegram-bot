@@ -52,7 +52,7 @@ LeaseStatus = Literal['pending', 'active', 'revoking', 'refunded', 'expired']
 class StockInput(BaseModel):
     id: Annotated[int | None, Field(gt=0)] = None
     host_ids: Annotated[list[UUID], Field(max_length=32)] = Field(default_factory=list)
-    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)] | None = None
     price_kopeks: Price
     enabled: bool = True
 
@@ -237,8 +237,8 @@ async def save_stock(
             async with RemnaWaveService().get_api_client() as api:
                 if record is None:
                     ids = [str(identifier) for identifier in dict.fromkeys(payload.host_ids)]
-                    squad_uuid, names = await prepare_stock(db, api, ids)
-                    record = DedicatedServer(squad_uuid=squad_uuid, host_ids=ids)
+                    squad_uuid, names, default_name = await prepare_stock(db, api, ids)
+                    record = DedicatedServer(squad_uuid=squad_uuid, host_ids=ids, name=default_name)
                     db.add(record)
                 else:
                     names = await validate_stock(db, api, record.squad_uuid, expected_hosts=set(record.host_ids))
@@ -248,7 +248,8 @@ async def save_stock(
             raise HTTPException(503, 'private_panel_unavailable') from exc
     else:
         names = record.host_names
-    record.name = payload.name
+    if payload.name is not None:
+        record.name = payload.name
     record.price_kopeks = payload.price_kopeks
     record.enabled = payload.enabled
     record.host_names = names

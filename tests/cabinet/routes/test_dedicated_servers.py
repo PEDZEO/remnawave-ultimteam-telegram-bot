@@ -41,6 +41,7 @@ HOSTS = [f'22222222-2222-4333-8444-{index:012d}' for index in (1, 2, 3)]
 class Panel:
     def __init__(self):
         self.squads = {PRIVATE: ['in1', 'in2'], ANOTHER: ['in3'], REGULAR: ['base'], SPECIAL: ['special']}
+        self.squad_names = {PRIVATE: 'Japan Private', ANOTHER: 'Finland Private'}
         self.members = {'1001': [REGULAR, SPECIAL], '1002': [REGULAR]}
         self.fail_after_write = False
         self.ignore_revoke = False
@@ -51,6 +52,7 @@ class Panel:
         return [
             SimpleNamespace(
                 uuid=uuid,
+                name=self.squad_names.get(uuid, uuid),
                 inbounds=[SimpleNamespace(uuid=item, tag=f'tag-{item}', profile_uuid='profile') for item in ids],
                 members_count=sum(uuid in member for member in self.members.values()),
             )
@@ -63,6 +65,7 @@ class Panel:
     async def create_internal_squad(self, name, inbounds):
         self.created.append((name, inbounds))
         self.squads[PRIVATE] = inbounds
+        self.squad_names[PRIVATE] = name
         return await self.get_internal_squad_by_uuid(PRIVATE)
 
     async def get_hosts(self):
@@ -199,13 +202,13 @@ async def store(monkeypatch, tmp_path):
         await engine.dispose()
 
 
-async def _add(client, squad=PRIVATE, price=200_000):
+async def _add(client, squad=PRIVATE, price=200_000, name='Personal access'):
     response = await client.put(
         f'{ADMIN_URL}/stock',
         headers=ADMIN,
         json={
             'host_ids': HOSTS[:2] if squad == PRIVATE else HOSTS[2:],
-            'name': 'Personal access',
+            **({'name': name} if name is not None else {}),
             'price_kopeks': price,
             'enabled': True,
         },
@@ -242,6 +245,24 @@ async def _due(sessions, lease_id, **values):
             )
         )
         await db.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('squad_name', 'expected'),
+    [('Japan Private', 'Japan Private'), ('private', 'Tokyo / Osaka'), (None, 'Tokyo / Osaka')],
+)
+async def test_default_stock_name_uses_visible_group_not_technical_name(store, squad_name, expected):
+    client, _sessions, panel = store
+    if squad_name is None:
+        panel.squads.pop(PRIVATE)
+    else:
+        panel.squad_names[PRIVATE] = squad_name
+    stock = await _add(client, name=None)
+    assert stock['name'] == expected
+    result = await _buy(client, stock)
+    assert result.status_code == 202
+    assert result.json()['server']['name'] == expected
 
 
 @pytest.mark.asyncio

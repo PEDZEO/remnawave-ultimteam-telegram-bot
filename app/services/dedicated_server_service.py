@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -87,7 +88,16 @@ async def is_managed_squad(squad_uuid: str) -> bool:
         return await db.scalar(select(DedicatedServer.id).where(DedicatedServer.squad_uuid == squad_uuid)) is not None
 
 
-async def prepare_stock(db: AsyncSession, api: RemnaWaveAPI, ids: list[str]) -> tuple[str, list[str]]:
+def stock_display_name(squad_name: str, host_names: list[str]) -> str:
+    name = squad_name.strip()
+    lowered = name.casefold()
+    if len(name) >= 2 and lowered != 'private' and not re.fullmatch(r'private-[0-9a-f]{16}', lowered):
+        return name[:120]
+    labels = [host.split(' · ', 1)[0].strip() for host in host_names]
+    return (' / '.join(dict.fromkeys(label for label in labels if len(label) >= 2)) or 'Private VPN')[:120]
+
+
+async def prepare_stock(db: AsyncSession, api: RemnaWaveAPI, ids: list[str]) -> tuple[str, list[str], str]:
     hosts = await selectable_hosts(api)
     desired = set(ids)
     chosen = [host for host in hosts if host['id'] in desired]
@@ -102,16 +112,15 @@ async def prepare_stock(db: AsyncSession, api: RemnaWaveAPI, ids: list[str]) -> 
     if touching:
         if len(touching) != 1 or {item.uuid for item in touching[0].inbounds} != inbounds:
             raise PrivateServerError('private_shared_inbound')
-        squad_uuid = touching[0].uuid
-        if await db.scalar(select(DedicatedServer.id).where(DedicatedServer.squad_uuid == squad_uuid)) is not None:
+        squad = touching[0]
+        if await db.scalar(select(DedicatedServer.id).where(DedicatedServer.squad_uuid == squad.uuid)) is not None:
             raise PrivateServerError('private_stock_conflict')
     else:
         # Stable name makes a retry after a lost panel response discover the same squad.
         tag = sha256(','.join(sorted(inbounds)).encode()).hexdigest()[:16]
         squad = await api.create_internal_squad(f'Private-{tag}', sorted(inbounds))
-        squad_uuid = squad.uuid
-    names = await validate_stock(db, api, squad_uuid, expected_hosts=desired)
-    return squad_uuid, names
+    names = await validate_stock(db, api, squad.uuid, expected_hosts=desired)
+    return squad.uuid, names, stock_display_name(squad.name, names)
 
 
 async def validate_stock(
