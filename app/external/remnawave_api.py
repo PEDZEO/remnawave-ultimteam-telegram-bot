@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import aiohttp
 import structlog
 
+from app.config import settings
 from app.services.metered_traffic_policy import is_metered_traffic_enabled
 
 
@@ -574,7 +575,14 @@ class RemnaWaveAPI:
             hwidDeviceLimit=data.get('hwidDeviceLimit'),
             status=data.get('status'),
         )
-        response = await self._make_request('POST', '/api/users', data)
+        if active_internal_squads and settings.DEDICATED_SERVERS_ENABLED:
+            from app.services.dedicated_server_service import squad_write_guard
+
+            async with squad_write_guard(None, active_internal_squads) as squads:
+                data['activeInternalSquads'] = squads
+                response = await self._make_request('POST', '/api/users', data)
+        else:
+            response = await self._make_request('POST', '/api/users', data)
         user = self._parse_user(response['response'])
         logger.info(
             'POST /api/users response',
@@ -736,7 +744,14 @@ class RemnaWaveAPI:
             hwidDeviceLimit=data.get('hwidDeviceLimit'),
             status=data.get('status'),
         )
-        response = await self._make_request('PATCH', '/api/users', data)
+        if active_internal_squads is not None and settings.DEDICATED_SERVERS_ENABLED:
+            from app.services.dedicated_server_service import squad_write_guard
+
+            async with squad_write_guard(uuid, active_internal_squads) as squads:
+                data['activeInternalSquads'] = squads
+                response = await self._make_request('PATCH', '/api/users', data)
+        else:
+            response = await self._make_request('PATCH', '/api/users', data)
         user = self._parse_user(response['response'])
         logger.info(
             'PATCH /api/users response',
@@ -838,6 +853,25 @@ class RemnaWaveAPI:
 
         return users
 
+    async def get_hosts(self) -> list[dict[str, Any]]:
+        response = await self._make_request('GET', '/api/hosts')
+        return response['response']
+
+    async def get_dedicated_user(self, uuid: str) -> RemnaWaveUser | None:
+        # A 400 is not proof of revocation or deletion.
+        try:
+            response = await self._make_request('GET', f'/api/users/{uuid}', quiet_statuses=(404,))
+        except RemnaWaveAPIError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return self._parse_user(response['response'])
+
+    async def replace_dedicated_user_squads(self, uuid: str, squads: list[str]) -> None:
+        # Lease worker holds the lease row lock. Update only membership, not traffic policy.
+        identifier = {'id': int(uuid)} if _is_numeric_identifier(uuid) else {'uuid': uuid}
+        await self._make_request('PATCH', '/api/users', {**identifier, 'activeInternalSquads': squads})
+
     async def get_internal_squads(self) -> list[RemnaWaveInternalSquad]:
         response = await self._make_request('GET', '/api/internal-squads')
         return [self._parse_internal_squad(squad) for squad in response['response']['internalSquads']]
@@ -884,6 +918,11 @@ class RemnaWaveAPI:
 
     async def add_users_to_internal_squad(self, uuid: str) -> bool:
         """Добавляет всех пользователей в Internal Squad (bulk action)"""
+        if settings.DEDICATED_SERVERS_ENABLED:
+            from app.services.dedicated_server_service import is_managed_squad
+
+            if await is_managed_squad(uuid):
+                raise RemnaWaveAPIError('Private store squads cannot be bulk-assigned', status_code=409)
         response = await self._make_request('POST', f'/api/internal-squads/{uuid}/bulk-actions/add-users')
         return _event_succeeded(response)
 

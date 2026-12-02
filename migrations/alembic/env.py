@@ -12,6 +12,7 @@ from alembic import context
 sys.path.append(str(Path(__file__).parent.parent.parent))
 
 from app.database.models import Base
+from app.database import dedicated_servers  # noqa: F401 - register models for autogenerate
 from app.config import settings
 
 config = context.config

@@ -47,6 +47,7 @@ from .auth import router as auth_router
 from .balance import router as balance_router
 from .branding import router as branding_router
 from .contests import router as contests_router
+from .dedicated_servers import admin_router as admin_dedicated_servers_router, router as dedicated_servers_router
 from .gift import router as gift_router
 from .guest_support import router as guest_support_router
 from .info import router as info_router
@@ -85,6 +86,7 @@ router.include_router(auth_router)
 router.include_router(account_linking_router)
 router.include_router(oauth_router)
 router.include_router(subscription_router)
+router.include_router(dedicated_servers_router)
 router.include_router(tap_rewards_router)
 router.include_router(balance_router)
 router.include_router(referral_router)
@@ -116,6 +118,7 @@ router.include_router(admin_account_linking_router)
 router.include_router(admin_wheel_router)
 router.include_router(admin_tariffs_router)
 router.include_router(admin_servers_router)
+router.include_router(admin_dedicated_servers_router)
 router.include_router(admin_stats_router)
 router.include_router(admin_sales_stats_router)
 router.include_router(admin_ban_system_router)

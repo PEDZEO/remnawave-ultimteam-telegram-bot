@@ -17,6 +17,8 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import settings
+from app.database.dedicated_servers import DedicatedServer
 from app.database.models import (
     PromoGroup,
     ServerSquad,
@@ -29,6 +31,12 @@ from app.database.models import (
 
 
 logger = structlog.get_logger(__name__)
+
+
+def _without_private_stock(query):
+    if settings.DEDICATED_SERVERS_ENABLED:
+        return query.where(ServerSquad.squad_uuid.not_in(select(DedicatedServer.squad_uuid)))
+    return query
 
 
 async def _get_default_promo_group_id(db: AsyncSession) -> int | None:
@@ -107,12 +115,12 @@ async def get_server_squad_by_id(db: AsyncSession, server_id: int) -> ServerSqua
 async def get_all_server_squads(
     db: AsyncSession, available_only: bool = False, page: int = 1, limit: int = 50
 ) -> tuple[list[ServerSquad], int]:
-    query = select(ServerSquad)
+    query = _without_private_stock(select(ServerSquad))
 
     if available_only:
         query = query.where(ServerSquad.is_available == True)
 
-    count_query = select(func.count(ServerSquad.id))
+    count_query = _without_private_stock(select(func.count(ServerSquad.id)))
     if available_only:
         count_query = count_query.where(ServerSquad.is_available == True)
 
@@ -140,6 +148,7 @@ async def get_available_server_squads(
         .where(ServerSquad.is_available.is_(True))
         .order_by(ServerSquad.sort_order, ServerSquad.display_name)
     )
+    query = _without_private_stock(query)
 
     if exclude_trial_only:
         query = query.where(ServerSquad.is_trial_eligible.is_(False))
@@ -292,9 +301,14 @@ async def sync_with_remnawave(db: AsyncSession, remnawave_squads: list[dict]) ->
         existing_servers[server.squad_uuid] = server
 
     remnawave_uuids = {squad['uuid'] for squad in remnawave_squads}
+    private_uuids: set[str] = set()
+    if settings.DEDICATED_SERVERS_ENABLED:
+        private_uuids = set(await db.scalars(select(DedicatedServer.squad_uuid)))
 
     for squad in remnawave_squads:
         squad_uuid = squad['uuid']
+        if squad_uuid in private_uuids:
+            continue
         original_name = squad.get('name', f'Squad {squad_uuid[:8]}')
 
         if squad_uuid in existing_servers:
@@ -427,7 +441,7 @@ async def get_trial_eligible_server_squads(
     db: AsyncSession,
     include_unavailable: bool = False,
 ) -> list[ServerSquad]:
-    query = select(ServerSquad).where(ServerSquad.is_trial_eligible.is_(True))
+    query = _without_private_stock(select(ServerSquad).where(ServerSquad.is_trial_eligible.is_(True)))
 
     result = await db.execute(query)
     squads = result.scalars().unique().all()
