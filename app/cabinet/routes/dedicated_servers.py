@@ -47,6 +47,7 @@ admin_router = APIRouter(prefix='/admin/dedicated-servers', tags=['Cabinet Admin
 can_read = require_permission('servers:read')
 can_edit = require_permission('servers:edit')
 Price = Annotated[int, Field(gt=0, le=100_000_000, strict=True)]
+StorefrontLabel = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 LeaseStatus = Literal['pending', 'active', 'revoking', 'refunded', 'expired']
 
 
@@ -54,6 +55,7 @@ class StockInput(BaseModel):
     id: Annotated[int | None, Field(gt=0)] = None
     host_ids: Annotated[list[UUID], Field(max_length=32)] = Field(default_factory=list)
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)] | None = None
+    display_name_override: StorefrontLabel | None = None
     price_kopeks: Price
     enabled: bool = True
 
@@ -71,6 +73,19 @@ class AdminStockInfo(StockInfo):
     squad_uuid: str
     enabled: bool
     occupied: bool
+    auto_name: str
+    display_name_override: str | None
+
+
+class HostLabelInfo(BaseModel):
+    id: str
+    source_name: str
+    alias: str | None
+
+
+class StockLabelsInput(BaseModel):
+    display_name_override: StorefrontLabel | None = None
+    host_aliases: Annotated[dict[UUID, StorefrontLabel], Field(max_length=32)]
 
 
 class ChargeInput(BaseModel):
@@ -110,10 +125,23 @@ def _require_enabled() -> None:
 
 
 def _customer_stock_info(server: DedicatedServer, group_name: str | None) -> StockInfo:
-    stock = StockInfo.model_validate(server)
-    if group_name and group_name.strip():
-        stock.name = group_name
-    return stock
+    return StockInfo(
+        id=server.id,
+        name=server.storefront_name(group_name),
+        price_kopeks=server.price_kopeks,
+        host_names=server.storefront_host_names(),
+    )
+
+
+def _admin_stock_info(server: DedicatedServer, group_name: str | None, occupied: bool) -> AdminStockInfo:
+    return AdminStockInfo(
+        **_customer_stock_info(server, group_name).model_dump(),
+        squad_uuid=server.squad_uuid,
+        enabled=server.enabled,
+        occupied=occupied,
+        auto_name=group_name if group_name and group_name.strip() else server.name,
+        display_name_override=server.display_name_override,
+    )
 
 
 def _named_stock():
@@ -213,18 +241,10 @@ async def list_stock(
     busy = set(
         await db.scalars(select(DedicatedServerLease.server_id).where(DedicatedServerLease.status.in_(OCCUPIED)))
     )
-    rows = await db.scalars(select(DedicatedServer).order_by(DedicatedServer.id))
+    rows = await db.execute(_named_stock().order_by(DedicatedServer.id))
     return AdminStatus(
         enabled=True,
-        stock=[
-            AdminStockInfo(
-                **StockInfo.model_validate(server).model_dump(),
-                squad_uuid=server.squad_uuid,
-                enabled=server.enabled,
-                occupied=server.id in busy,
-            )
-            for server in rows
-        ],
+        stock=[_admin_stock_info(server, group_name, server.id in busy) for server, group_name in rows],
     )
 
 
@@ -265,7 +285,8 @@ async def save_stock(
                     record = DedicatedServer(squad_uuid=squad_uuid, host_ids=ids, name=default_name)
                     db.add(record)
                 else:
-                    names = await validate_stock(db, api, record.squad_uuid, expected_hosts=set(record.host_ids))
+                    validated = await validate_stock(db, api, record.squad_uuid, expected_hosts=set(record.host_ids))
+                    names = [validated[host_id] for host_id in record.host_ids]
         except PrivateServerError as exc:
             raise HTTPException(exc.status, exc.code) from exc
         except (RemnaWaveAPIError, OSError, RuntimeError) as exc:
@@ -274,6 +295,8 @@ async def save_stock(
         names = record.host_names
     if payload.name is not None:
         record.name = payload.name
+    if 'display_name_override' in payload.model_fields_set:
+        record.display_name_override = payload.display_name_override
     record.price_kopeks = payload.price_kopeks
     record.enabled = payload.enabled
     record.host_names = names
@@ -282,12 +305,62 @@ async def save_stock(
     except IntegrityError as exc:
         await db.rollback()
         raise HTTPException(409, 'private_stock_conflict') from exc
-    return AdminStockInfo(
-        **StockInfo.model_validate(record).model_dump(),
-        squad_uuid=record.squad_uuid,
-        enabled=record.enabled,
-        occupied=occupied,
-    )
+    group_name = await db.scalar(select(ServerSquad.display_name).where(ServerSquad.squad_uuid == record.squad_uuid))
+    return _admin_stock_info(record, group_name, occupied)
+
+
+async def _stock_source_names(host_ids: list[str]) -> dict[str, str]:
+    try:
+        async with RemnaWaveService().get_api_client() as api:
+            panel_hosts = await api.get_hosts()
+    except (RemnaWaveAPIError, OSError, RuntimeError) as exc:
+        raise HTTPException(503, 'private_panel_unavailable') from exc
+    names = {host.get('uuid'): str(host.get('remark') or 'VPN')[:120] for host in panel_hosts}
+    if not all(host_id in names for host_id in host_ids):
+        raise HTTPException(409, 'private_missing_hosts')
+    return {host_id: names[host_id] for host_id in host_ids}
+
+
+@admin_router.get('/stock/{stock_id}/labels', response_model=list[HostLabelInfo])
+async def get_stock_labels(
+    stock_id: int,
+    _admin: User = Depends(can_read),
+    db: AsyncSession = Depends(get_cabinet_db),
+):
+    _require_enabled()
+    stock = await db.get(DedicatedServer, stock_id)
+    if stock is None:
+        raise HTTPException(404, 'private_unavailable')
+    sources = await _stock_source_names(stock.host_ids)
+    aliases = stock.host_aliases or {}
+    return [
+        HostLabelInfo(id=host_id, source_name=source_name, alias=aliases.get(host_id))
+        for host_id, source_name in sources.items()
+    ]
+
+
+@admin_router.put('/stock/{stock_id}/labels', status_code=204)
+async def save_stock_labels(
+    stock_id: int,
+    payload: StockLabelsInput,
+    _admin: User = Depends(can_edit),
+    db: AsyncSession = Depends(get_cabinet_db),
+):
+    _require_enabled()
+    stock = await db.scalar(select(DedicatedServer).where(DedicatedServer.id == stock_id).with_for_update())
+    if stock is None:
+        raise HTTPException(404, 'private_unavailable')
+    aliases = {str(host_id): alias for host_id, alias in payload.host_aliases.items()}
+    if not set(aliases).issubset(stock.host_ids):
+        raise HTTPException(422, 'private_unknown_host_alias')
+    if aliases and aliases != (stock.host_aliases or {}):
+        # The old snapshot did not guarantee array order. Align it before the
+        # first override so aliases always identify an actual host by UUID.
+        sources = await _stock_source_names(stock.host_ids)
+        stock.host_names = list(sources.values())
+    stock.display_name_override = payload.display_name_override
+    stock.host_aliases = aliases or None
+    await db.commit()
 
 
 @admin_router.get('/hosts', response_model=list[dict[str, str]])

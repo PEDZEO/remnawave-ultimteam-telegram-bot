@@ -28,8 +28,20 @@ class DedicatedServer(Base):
     squad_uuid = Column(String(36), nullable=False, unique=True)
     host_ids = Column(JSON, nullable=False, default=list)
     host_names = Column(JSON, nullable=False, default=list)
+    display_name_override = Column(String(120), nullable=True)
+    host_aliases = Column(JSON(none_as_null=True), nullable=True)
     price_kopeks = Column(Integer, nullable=False)
     enabled = Column(Boolean, nullable=False, default=True)
+
+    def storefront_name(self, group_name: str | None) -> str:
+        return self.display_name_override or (group_name if group_name and group_name.strip() else self.name)
+
+    def storefront_host_names(self) -> list[str]:
+        if not self.host_aliases:
+            return self.host_names
+        return [
+            self.host_aliases.get(host_id, name) for host_id, name in zip(self.host_ids, self.host_names, strict=True)
+        ]
 
 
 class DedicatedServerLease(Base):

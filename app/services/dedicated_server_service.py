@@ -121,7 +121,8 @@ async def prepare_stock(db: AsyncSession, api: RemnaWaveAPI, ids: list[str]) -> 
         # Stable name makes a retry after a lost panel response discover the same squad.
         tag = sha256(','.join(sorted(inbounds)).encode()).hexdigest()[:16]
         squad = await api.create_internal_squad(f'Private-{tag}', sorted(inbounds))
-    names = await validate_stock(db, api, squad.uuid, expected_hosts=desired)
+    host_names = await validate_stock(db, api, squad.uuid, expected_hosts=desired)
+    names = [host_names[host_id] for host_id in ids]
     return squad.uuid, names, stock_display_name(squad.name, names)
 
 
@@ -132,7 +133,7 @@ async def validate_stock(
     *,
     is_member: bool = False,
     expected_hosts: set[str] | None = None,
-) -> list[str]:
+) -> dict[str, str]:
     squads = await api.get_internal_squads()
     squad = next((item for item in squads if item.uuid == squad_uuid), None)
     if not squad or not squad.inbounds:
@@ -204,7 +205,7 @@ async def validate_stock(
         )
     ):
         raise PrivateServerError('private_public_catalog')
-    return [str(host.get('remark') or 'VPN')[:120] for host in eligible_hosts]
+    return {host['uuid']: str(host.get('remark') or 'VPN')[:120] for host in eligible_hosts if host.get('uuid')}
 
 
 async def reserve(
@@ -509,7 +510,7 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> b
         # Start the paid term only after successful readback.
         lease.expires_at = datetime.now(UTC) + TERM
     lease.next_attempt_at = min(datetime.now(UTC) + AUDIT_DELAY, lease.expires_at, base_until, panel.expire_at)
-    server.host_names = names
+    server.host_names = [names[host_id] for host_id in server.host_ids]
     await db.commit()
     return activated
 

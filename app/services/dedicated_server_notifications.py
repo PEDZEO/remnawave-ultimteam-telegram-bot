@@ -31,7 +31,7 @@ async def send_private_server_notice(
                         DedicatedServerLease.user_id,
                         DedicatedServerLease.price_kopeks,
                         DedicatedServerLease.expires_at,
-                        DedicatedServer.name,
+                        DedicatedServer,
                         ServerSquad.display_name,
                         User.telegram_id,
                     )
@@ -44,8 +44,8 @@ async def send_private_server_notice(
             ).one_or_none()
         if row is None:
             return
-        user_id, initial_amount, expires_at, saved_name, group_name, telegram_id = row
-        name = (group_name if group_name and group_name.strip() else saved_name).replace('\n', ' ')
+        user_id, initial_amount, expires_at, server, group_name, telegram_id = row
+        name = server.storefront_name(group_name).replace('\n', ' ')
         amount = amount_kopeks if amount_kopeks is not None else initial_amount
         rubles, kopeks = divmod(amount, 100)
         title = 'Приватный сервер куплен' if action == 'purchase' else 'Приватный сервер продлён'

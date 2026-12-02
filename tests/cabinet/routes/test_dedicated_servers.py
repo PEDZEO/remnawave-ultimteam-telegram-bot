@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.cabinet.dependencies import get_cabinet_db, get_current_cabinet_user
 from app.cabinet.routes import dedicated_servers
 from app.database.crud.server_squad import get_all_server_squads
-from app.database.dedicated_servers import DedicatedServerLease
+from app.database.dedicated_servers import DedicatedServer, DedicatedServerLease
 from app.database.models import ServerSquad, Transaction, User
 from app.external.remnawave_api import RemnaWaveAPI, RemnaWaveAPIError, UserStatus
 from app.services import dedicated_server_service as service
@@ -48,6 +48,7 @@ class Panel:
         self.ignore_revoke = False
         self.writes = []
         self.created = []
+        self.reverse_hosts = False
         self.notice = AsyncMock()
 
     async def get_internal_squads(self):
@@ -71,7 +72,7 @@ class Panel:
         return await self.get_internal_squad_by_uuid(PRIVATE)
 
     async def get_hosts(self):
-        return [
+        hosts = [
             {
                 'uuid': identifier,
                 'remark': name,
@@ -83,6 +84,7 @@ class Panel:
                 HOSTS, [('Tokyo', 'in1'), ('Osaka', 'in2'), ('Finland', 'in3')], strict=True
             )
         ]
+        return list(reversed(hosts)) if self.reverse_hosts else hosts
 
     async def get_internal_squad_accessible_nodes(self, uuid):
         return [
@@ -124,7 +126,9 @@ async def store(monkeypatch, tmp_path):
     engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "store.sqlite"}')
     previous = importlib.import_module('migrations.alembic.versions.0062_add_antarctic_cabinet')
     migration = importlib.import_module('migrations.alembic.versions.0063_add_dedicated_server_store')
+    labels_migration = importlib.import_module('migrations.alembic.versions.0064_add_private_storefront_labels')
     assert migration.down_revision == previous.revision
+    assert labels_migration.down_revision == migration.revision
 
     def run_migration(connection, action):
         with Operations.context(MigrationContext.configure(connection)):
@@ -158,6 +162,7 @@ async def store(monkeypatch, tmp_path):
         await conn.run_sync(ServerSquad.__table__.create)
         await conn.run_sync(run_migration, previous.upgrade)
         await conn.run_sync(run_migration, migration.upgrade)
+        await conn.run_sync(run_migration, labels_migration.upgrade)
 
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     panel = Panel()
@@ -200,6 +205,7 @@ async def store(monkeypatch, tmp_path):
             yield client, sessions, panel
     finally:
         async with engine.begin() as conn:
+            await conn.run_sync(run_migration, labels_migration.downgrade)
             await conn.run_sync(run_migration, migration.downgrade)
             assert await conn.scalar(text('SELECT COUNT(*) FROM antarctic_accounts')) == 0
             await conn.run_sync(run_migration, previous.downgrade)
@@ -276,6 +282,57 @@ async def test_default_stock_name_uses_visible_group_not_technical_name(store, s
     result = await _buy(client, stock)
     assert result.status_code == 202
     assert result.json()['server']['name'] == expected
+
+
+@pytest.mark.asyncio
+async def test_storefront_labels_are_uuid_scoped_and_do_not_change_access(store):
+    client, sessions, panel = store
+    stock = await _add(client)
+    stock_id = stock['id']
+    async with sessions() as db:
+        db.add(ServerSquad(squad_uuid=PRIVATE, display_name='Название группы', is_available=False))
+        # Reproduce a legacy cached array that arrived in the opposite API order.
+        await db.execute(
+            update(DedicatedServer).where(DedicatedServer.id == stock_id).values(host_names=['Osaka', 'Tokyo'])
+        )
+        await db.commit()
+    panel.reverse_hosts = True
+    url = f'{ADMIN_URL}/stock/{stock_id}/labels'
+    restricted = await client.put(url, headers=FIRST, json={'host_aliases': {HOSTS[0]: 'A'}})
+    assert restricted.status_code == 403
+    source = (await client.get(url, headers=ADMIN)).json()
+    assert [(host['id'], host['source_name']) for host in source] == [(HOSTS[0], 'Tokyo'), (HOSTS[1], 'Osaka')]
+    assert (
+        await client.put(url, headers=ADMIN, json={'host_aliases': {HOSTS[2]: 'Not this listing'}})
+    ).status_code == 422
+
+    partial = {'display_name_override': 'Мой сервер', 'host_aliases': {HOSTS[0]: 'Первый хост'}}
+    assert (await client.put(url, headers=ADMIN, json=partial)).status_code == 204
+    available = (await client.get(USER_URL, headers=FIRST)).json()['available'][0]
+    assert available['name'] == 'Мой сервер'
+    assert available['host_names'] == ['Первый хост', 'Osaka']
+    assert available['price_kopeks'] == stock['price_kopeks']
+    assert panel.writes == [] and await _balance(sessions, 1) == 500000
+
+    complete = {
+        'display_name_override': 'Мой сервер',
+        'host_aliases': {HOSTS[0]: 'Первый хост', HOSTS[1]: 'Второй хост'},
+    }
+    assert (await client.put(url, headers=ADMIN, json=complete)).status_code == 204
+    assert (await _buy(client, stock)).json()['server']['host_names'] == ['Первый хост', 'Второй хост']
+    await service.process_due_leases()
+    lease = (await client.get(USER_URL, headers=FIRST)).json()['lease']
+    assert lease['server']['host_names'] == ['Первый хост', 'Второй хост']
+    assert lease['status'] == 'active'
+    assert panel.members['1001'] == [REGULAR, SPECIAL, PRIVATE]
+    assert (
+        await client.put(url, headers=ADMIN, json={'display_name_override': None, 'host_aliases': {}})
+    ).status_code == 204
+    reset = (await client.get(USER_URL, headers=FIRST)).json()['lease']
+    assert reset['server']['name'] == 'Название группы'
+    assert reset['server']['host_names'] == ['Tokyo', 'Osaka']
+    assert reset['expires_at'] == lease['expires_at']
+    assert len(panel.writes) == 1 and await _balance(sessions, 1) == 300000
 
 
 @pytest.mark.asyncio
