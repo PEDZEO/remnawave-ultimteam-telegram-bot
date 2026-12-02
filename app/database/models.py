@@ -169,6 +169,7 @@ class PaymentMethod(Enum):
     JUPITER = 'jupiter'
     DONUT = 'donut'
     LAVA = 'lava'
+    ANTARCTIC = 'antarctic'
     MANUAL = 'manual'
     BALANCE = 'balance'
 
@@ -2249,6 +2250,28 @@ class AntarcticOrder(Base):
     created_at = Column(AwareDateTime(), nullable=False)
     expires_at = Column(AwareDateTime(), nullable=True)
     subscription_url = Column(Text, nullable=True)
+
+
+class AntarcticAccount(Base):
+    __tablename__ = 'antarctic_accounts'
+
+    owner = Column(String(64), primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, unique=True)
+
+
+class AntarcticTopUp(Base):
+    __tablename__ = 'antarctic_topups'
+    __table_args__ = (Index('ix_antarctic_topups_owner_created', 'owner', 'created_at'),)
+
+    id = Column(String(36), primary_key=True)
+    owner = Column(String(64), nullable=False)
+    # Keep the payment record even if the cabinet account is removed.
+    user_id = Column(Integer, nullable=False)
+    amount_kopeks = Column(Integer, nullable=False)
+    amount = Column(String(24), nullable=False)
+    operation_id = Column(String(36), unique=True, nullable=True)
+    status = Column(String(16), nullable=False)
+    created_at = Column(AwareDateTime(), nullable=False)
 
 
 class Transaction(Base):
