@@ -24,6 +24,7 @@ from app.database.models import (
     User,
 )
 from app.external.remnawave_api import RemnaWaveAPI, UserStatus
+from app.services.dedicated_server_notifications import send_private_server_notice
 from app.services.remnawave_service import RemnaWaveService
 
 
@@ -32,6 +33,7 @@ TERM = timedelta(days=30)
 PROVISION_WINDOW = timedelta(minutes=5)
 RETRY_DELAY = timedelta(seconds=30)
 AUDIT_DELAY = timedelta(minutes=5)
+PAUSED_AUDIT_DELAY = timedelta(minutes=1)
 
 
 class PrivateServerError(Exception):
@@ -41,23 +43,23 @@ class PrivateServerError(Exception):
         self.status = status
 
 
-async def subscription_covers_term(
+async def active_paid_subscription_end(
     db: AsyncSession,
-    user_id: int,
+    user_id: int | None,
     now: datetime,
-    *,
-    until: datetime | None = None,
-) -> bool:
-    return (
-        await db.scalar(
-            select(Subscription.id).where(
-                Subscription.user_id == user_id,
-                Subscription.is_trial.is_(False),
-                Subscription.status == SubscriptionStatus.ACTIVE.value,
-                Subscription.end_date >= (until or now + TERM),
-            )
+) -> datetime | None:
+    if user_id is None:
+        return None
+    return await db.scalar(
+        select(Subscription.end_date)
+        .where(
+            Subscription.user_id == user_id,
+            Subscription.is_trial.is_(False),
+            Subscription.status == SubscriptionStatus.ACTIVE.value,
+            Subscription.end_date > now,
         )
-        is not None
+        .order_by(Subscription.end_date.desc())
+        .limit(1)
     )
 
 
@@ -225,7 +227,7 @@ async def reserve(
         if existing.server_id != server_id or existing.price_kopeks != expected_price:
             raise PrivateServerError('private_request_conflict')
         return existing
-    if not panel_user or not await subscription_covers_term(db, user_id, now):
+    if not panel_user or not await active_paid_subscription_end(db, user_id, now):
         raise PrivateServerError('private_subscription_required', 403)
     if (
         await db.scalar(
@@ -311,7 +313,7 @@ async def renew(
     lease_id: int,
     price: int,
     request_key: str,
-) -> DedicatedServerLease:
+) -> tuple[DedicatedServerLease, bool]:
     now = datetime.now(UTC)
     await db.scalar(select(User.id).where(User.id == user_id).with_for_update())
     lease = await db.scalar(
@@ -330,7 +332,7 @@ async def renew(
     if previous is not None:
         if previous.price_kopeks != price:
             raise PrivateServerError('private_request_conflict')
-        return lease
+        return lease, False
     if lease.status != 'active' or lease.expires_at is None or lease.expires_at <= now:
         raise PrivateServerError('private_unavailable')
     server = await db.scalar(select(DedicatedServer).where(DedicatedServer.id == lease.server_id).with_for_update())
@@ -339,7 +341,7 @@ async def renew(
     if price != server.price_kopeks:
         raise PrivateServerError('private_price_changed')
     until = lease.expires_at + TERM
-    if not await subscription_covers_term(db, user_id, now, until=until):
+    if not await active_paid_subscription_end(db, user_id, now):
         raise PrivateServerError('private_renew_subscription_required', 403)
     renewed = DedicatedServerRenewal(lease_id=lease_id, request_key=request_key, price_kopeks=price, expires_at=until)
     try:
@@ -385,19 +387,23 @@ async def renew(
         await db.rollback()
         raise
     await db.refresh(lease)
-    return lease
+    return lease, True
+
+
+async def _detach_private_squad(api: RemnaWaveAPI, panel_user: str, squad: str, current: list[str]) -> None:
+    if squad in current:
+        await api.replace_dedicated_user_squads(panel_user, [item for item in current if item != squad])
+        observed = await api.get_dedicated_user(panel_user)
+        if observed is not None and squad in squad_ids(observed.active_internal_squads):
+            raise PrivateServerError('private_revocation_unconfirmed', 503)
 
 
 async def _revoke(db: AsyncSession, api: RemnaWaveAPI, lease: DedicatedServerLease, server: DedicatedServer):
     panel_user = await api.get_dedicated_user(lease.panel_user)
     if panel_user is not None:
-        current = squad_ids(panel_user.active_internal_squads)
-        if server.squad_uuid in current:
-            desired = [item for item in current if item != server.squad_uuid]
-            await api.replace_dedicated_user_squads(lease.panel_user, desired)
-            observed = await api.get_dedicated_user(lease.panel_user)
-            if observed is not None and server.squad_uuid in squad_ids(observed.active_internal_squads):
-                raise PrivateServerError('private_revocation_unconfirmed', 503)
+        await _detach_private_squad(
+            api, lease.panel_user, server.squad_uuid, squad_ids(panel_user.active_internal_squads)
+        )
     squad = await api.get_internal_squad_by_uuid(server.squad_uuid)
     if not squad or squad.members_count:
         # Never offer the inventory again when panel ownership is uncertain.
@@ -425,7 +431,7 @@ async def _revoke(db: AsyncSession, api: RemnaWaveAPI, lease: DedicatedServerLea
     lease.status = 'refunded' if lease.refund_required else 'expired'
 
 
-async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> None:
+async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> bool:
     # Keep wallet, grant and refund paths in the same lock order (user, then lease).
     owner = await db.scalar(select(DedicatedServerLease.user_id).where(DedicatedServerLease.id == lease_id))
     if owner is not None:
@@ -437,7 +443,7 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> N
         .execution_options(populate_existing=True)
     )
     if lease is None or lease.next_attempt_at > datetime.now(UTC):
-        return
+        return False
     server = await db.get(DedicatedServer, lease.server_id)
     now = datetime.now(UTC)
     live_identifier = await db.scalar(select(User.remnawave_uuid).where(User.id == lease.user_id))
@@ -450,30 +456,27 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> N
         lease.status = 'revoking'
         await db.commit()
         await advance_lease(db, api, lease_id)
-        return
+        return False
     if lease.status == 'revoking':
         await _revoke(db, api, lease, server)
         await db.commit()
-        return
+        return False
 
     panel = await api.get_dedicated_user(lease.panel_user)
     current = squad_ids(panel.active_internal_squads) if panel else []
-    # Active orders are reconciled too, in case another panel writer raced with the grant.
-    if lease.status == 'active' and (not panel or panel.status != UserStatus.ACTIVE):
-        lease.next_attempt_at = min(now + AUDIT_DELAY, lease.expires_at)
-        await db.commit()
-        return
-    if lease.status == 'pending' and (
-        not panel
-        or panel.status != UserStatus.ACTIVE
-        or panel.expire_at < now + TERM
-        or not await subscription_covers_term(db, lease.user_id, now)
-    ):
-        lease.refund_required = True
-        lease.status = 'revoking'
-        await db.commit()
-        await advance_lease(db, api, lease_id)
-        return
+    base_until = await active_paid_subscription_end(db, lease.user_id, now)
+    if base_until is None or panel is None or panel.status != UserStatus.ACTIVE or panel.expire_at <= now:
+        if lease.status == 'active':
+            # Pause only access. Preserve the reservation, wallet and original paid end date.
+            await _detach_private_squad(api, lease.panel_user, server.squad_uuid, current)
+            lease.next_attempt_at = min(now + PAUSED_AUDIT_DELAY, lease.expires_at)
+            await db.commit()
+        else:
+            lease.refund_required = True
+            lease.status = 'revoking'
+            await db.commit()
+            await advance_lease(db, api, lease_id)
+        return False
     try:
         names = await validate_stock(
             db,
@@ -491,7 +494,7 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> N
         lease.status = 'revoking'
         await db.commit()
         await advance_lease(db, api, lease_id)
-        return
+        return False
 
     if server.squad_uuid not in current:
         managed = set(await db.scalars(select(DedicatedServer.squad_uuid)))
@@ -500,13 +503,15 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> N
         observed = await api.get_dedicated_user(lease.panel_user)
         if observed is None or not set(desired).issubset(squad_ids(observed.active_internal_squads)):
             raise PrivateServerError('private_issue_unconfirmed', 503)
-    if lease.status == 'pending':
+    activated = lease.status == 'pending'
+    if activated:
         lease.status = 'active'
         # Start the paid term only after successful readback.
         lease.expires_at = datetime.now(UTC) + TERM
-    lease.next_attempt_at = min(datetime.now(UTC) + AUDIT_DELAY, lease.expires_at)
+    lease.next_attempt_at = min(datetime.now(UTC) + AUDIT_DELAY, lease.expires_at, base_until, panel.expire_at)
     server.host_names = names
     await db.commit()
+    return activated
 
 
 @asynccontextmanager
@@ -534,7 +539,12 @@ async def squad_write_guard(identifier: str | None, desired: list[str]) -> Async
             row = owned.first()
             if row:
                 lease, private_squad = row
-                if lease.status == 'active' and lease.expires_at and lease.expires_at > now:
+                if (
+                    lease.status == 'active'
+                    and lease.expires_at
+                    and lease.expires_at > now
+                    and await active_paid_subscription_end(db, lease.user_id, now)
+                ):
                     assigned = private_squad
         managed = set(await db.scalars(select(DedicatedServer.squad_uuid)))
         merged = [item for item in desired if item not in managed]
@@ -560,9 +570,10 @@ async def process_due_leases() -> None:
         return
     async with RemnaWaveService().get_api_client() as api:
         for lease_id in ids:
+            activated = False
             async with AsyncSessionLocal() as db:
                 try:
-                    await advance_lease(db, api, lease_id)
+                    activated = await advance_lease(db, api, lease_id)
                 except Exception:
                     await db.rollback()
                     logger.warning('Private server operation will be retried', lease_id=lease_id, exc_info=True)
@@ -576,6 +587,8 @@ async def process_due_leases() -> None:
                         .values(next_attempt_at=datetime.now(UTC) + RETRY_DELAY)
                     )
                     await db.commit()
+            if activated:
+                await send_private_server_notice(lease_id, 'purchase')
 
 
 async def run_worker() -> None:

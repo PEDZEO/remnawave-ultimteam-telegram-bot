@@ -12,16 +12,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database.dedicated_servers import OCCUPIED, DedicatedServer, DedicatedServerLease
-from app.database.models import User
+from app.database.models import ServerSquad, User
 from app.external.remnawave_api import RemnaWaveAPIError
+from app.services.dedicated_server_notifications import send_private_server_notice
 from app.services.dedicated_server_service import (
     PrivateServerError,
+    active_paid_subscription_end,
     prepare_stock,
     renew,
     reserve,
     run_worker,
     selectable_hosts,
-    subscription_covers_term,
     validate_stock,
 )
 from app.services.remnawave_service import RemnaWaveService
@@ -108,15 +109,33 @@ def _require_enabled() -> None:
         raise HTTPException(404, 'private_disabled')
 
 
-def _lease_info(lease: DedicatedServerLease, server: DedicatedServer) -> LeaseInfo:
+def _customer_stock_info(server: DedicatedServer, group_name: str | None) -> StockInfo:
+    stock = StockInfo.model_validate(server)
+    if group_name and group_name.strip():
+        stock.name = group_name
+    return stock
+
+
+def _named_stock():
+    return select(DedicatedServer, ServerSquad.display_name).outerjoin(
+        ServerSquad, ServerSquad.squad_uuid == DedicatedServer.squad_uuid
+    )
+
+
+def _lease_info(lease: DedicatedServerLease, server: DedicatedServer, group_name: str | None) -> LeaseInfo:
     return LeaseInfo(
         id=lease.id,
-        server=StockInfo.model_validate(server),
+        server=_customer_stock_info(server, group_name),
         status=lease.status,
         price_kopeks=lease.price_kopeks,
         expires_at=lease.expires_at,
         renewal_price_kopeks=server.price_kopeks if lease.status == 'active' and server.enabled else None,
     )
+
+
+async def _load_lease_info(db: AsyncSession, lease: DedicatedServerLease) -> LeaseInfo:
+    server, group_name = (await db.execute(_named_stock().where(DedicatedServer.id == lease.server_id))).one()
+    return _lease_info(lease, server, group_name)
 
 
 @router.get('', response_model=StoreStatus)
@@ -128,24 +147,27 @@ async def get_store(
         return StoreStatus(enabled=False)
     lease_row = (
         await db.execute(
-            select(DedicatedServerLease, DedicatedServer)
+            select(DedicatedServerLease, DedicatedServer, ServerSquad.display_name)
+            .select_from(DedicatedServerLease)
             .join(DedicatedServer, DedicatedServer.id == DedicatedServerLease.server_id)
+            .outerjoin(ServerSquad, ServerSquad.squad_uuid == DedicatedServer.squad_uuid)
             .where(DedicatedServerLease.user_id == user.id)
             .order_by(DedicatedServerLease.id.desc())
             .limit(1)
         )
     ).first()
     occupied = select(DedicatedServerLease.server_id).where(DedicatedServerLease.status.in_(OCCUPIED))
-    available = await db.scalars(
-        select(DedicatedServer)
+    available = await db.execute(
+        _named_stock()
         .where(DedicatedServer.enabled.is_(True), DedicatedServer.id.not_in(occupied))
         .order_by(DedicatedServer.price_kopeks, DedicatedServer.id)
     )
     return StoreStatus(
         enabled=True,
         balance_kopeks=user.balance_kopeks or 0,
-        eligible=bool(user.remnawave_uuid) and await subscription_covers_term(db, user.id, datetime.now(UTC)),
-        available=[StockInfo.model_validate(server) for server in available],
+        eligible=bool(user.remnawave_uuid)
+        and await active_paid_subscription_end(db, user.id, datetime.now(UTC)) is not None,
+        available=[_customer_stock_info(server, group_name) for server, group_name in available],
         lease=_lease_info(*lease_row) if lease_row else None,
     )
 
@@ -161,7 +183,7 @@ async def purchase(
         lease = await reserve(db, user.id, payload.server_id, payload.price_kopeks, str(payload.request_key))
     except PrivateServerError as exc:
         raise HTTPException(exc.status, exc.code) from exc
-    return _lease_info(lease, await db.get(DedicatedServer, lease.server_id))
+    return await _load_lease_info(db, lease)
 
 
 @router.post('/leases/{lease_id}/renew', response_model=LeaseInfo)
@@ -173,10 +195,12 @@ async def renew_lease(
 ):
     _require_enabled()
     try:
-        lease = await renew(db, user.id, lease_id, payload.price_kopeks, str(payload.request_key))
+        lease, renewed = await renew(db, user.id, lease_id, payload.price_kopeks, str(payload.request_key))
     except PrivateServerError as exc:
         raise HTTPException(exc.status, exc.code) from exc
-    return _lease_info(lease, await db.get(DedicatedServer, lease.server_id))
+    if renewed:
+        await send_private_server_notice(lease.id, 'renewal', payload.price_kopeks)
+    return await _load_lease_info(db, lease)
 
 
 @admin_router.get('', response_model=AdminStatus)

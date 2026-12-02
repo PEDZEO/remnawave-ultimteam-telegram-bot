@@ -43,10 +43,12 @@ class Panel:
         self.squads = {PRIVATE: ['in1', 'in2'], ANOTHER: ['in3'], REGULAR: ['base'], SPECIAL: ['special']}
         self.squad_names = {PRIVATE: 'Japan Private', ANOTHER: 'Finland Private'}
         self.members = {'1001': [REGULAR, SPECIAL], '1002': [REGULAR]}
+        self.expires_at = {}
         self.fail_after_write = False
         self.ignore_revoke = False
         self.writes = []
         self.created = []
+        self.notice = AsyncMock()
 
     async def get_internal_squads(self):
         return [
@@ -99,7 +101,7 @@ class Panel:
             return None
         return SimpleNamespace(
             status=UserStatus.ACTIVE,
-            expire_at=datetime.now(UTC) + timedelta(days=60),
+            expire_at=self.expires_at.get(uuid, datetime.now(UTC) + timedelta(days=60)),
             active_internal_squads=[{'uuid': item} for item in self.members[uuid]],
         )
 
@@ -184,6 +186,8 @@ async def store(monkeypatch, tmp_path):
 
     monkeypatch.setattr(dedicated_servers.settings, 'DEDICATED_SERVERS_ENABLED', True)
     monkeypatch.setattr(service, 'AsyncSessionLocal', sessions)
+    monkeypatch.setattr(service, 'send_private_server_notice', panel.notice)
+    monkeypatch.setattr(dedicated_servers, 'send_private_server_notice', panel.notice)
     monkeypatch.setattr(service.RemnaWaveService, 'get_api_client', mock_api)
     monkeypatch.setattr(PermissionService, 'check_permission', check_permission)
     monkeypatch.setattr(PermissionService, 'log_action', AsyncMock())
@@ -234,6 +238,15 @@ async def _balance(sessions, user_id):
         return await db.scalar(select(User.balance_kopeks).where(User.id == user_id))
 
 
+async def _set_base_end(sessions, user_id, until):
+    async with sessions() as db:
+        await db.execute(
+            text('UPDATE subscriptions SET end_date = :until WHERE user_id = :user_id'),
+            {'until': until.isoformat(sep=' '), 'user_id': user_id},
+        )
+        await db.commit()
+
+
 async def _due(sessions, lease_id, **values):
     async with sessions() as db:
         await db.execute(
@@ -263,6 +276,73 @@ async def test_default_stock_name_uses_visible_group_not_technical_name(store, s
     result = await _buy(client, stock)
     assert result.status_code == 202
     assert result.json()['server']['name'] == expected
+
+
+@pytest.mark.asyncio
+async def test_group_title_and_short_base_term_suspend_and_resume_without_releasing_stock(store):
+    client, sessions, panel = store
+    stock = await _add(client, name='Old host-derived title')
+    group_title = '🇳🇱 Нидерланды'
+    async with sessions() as db:
+        db.add(ServerSquad(squad_uuid=PRIVATE, display_name=group_title, is_available=False))
+        await db.commit()
+
+    short_end = datetime.now(UTC) + timedelta(hours=3)
+    panel.expires_at['1001'] = short_end
+    await _set_base_end(sessions, 1, short_end)
+    await _set_base_end(sessions, 2, datetime.now(UTC) - timedelta(hours=1))
+    guest_store = (await client.get(USER_URL, headers=SECOND)).json()
+    assert guest_store['eligible'] is False
+    assert guest_store['available'][0]['name'] == group_title
+    assert (await _buy(client, stock, SECOND)).status_code == 403
+    assert await _balance(sessions, 2) == 500000
+
+    assert (await client.get(USER_URL, headers=FIRST)).json()['eligible'] is True
+    bought = await _buy(client, stock)
+    assert bought.status_code == 202
+    assert bought.json()['server']['name'] == group_title
+    lease_id = bought.json()['id']
+    await service.process_due_leases()
+    active = (await client.get(USER_URL, headers=FIRST)).json()['lease']
+    assert active['status'] == 'active'
+    assert datetime.fromisoformat(active['expires_at']) > short_end
+    assert panel.members['1001'] == [REGULAR, SPECIAL, PRIVATE]
+    async with sessions() as db:
+        scheduled = await db.get(DedicatedServerLease, lease_id)
+        assert scheduled.next_attempt_at <= short_end
+        await db.execute(update(ServerSquad).where(ServerSquad.squad_uuid == PRIVATE).values(display_name='NL renamed'))
+        await db.commit()
+
+    await _set_base_end(sessions, 1, datetime.now(UTC) - timedelta(seconds=1))
+    await _due(sessions, lease_id)
+    await service.process_due_leases()
+    paused = (await client.get(USER_URL, headers=FIRST)).json()
+    assert paused['eligible'] is False
+    assert paused['lease']['expires_at'] == active['expires_at']
+    assert paused['lease']['server']['name'] == 'NL renamed'
+    assert panel.members['1001'] == [REGULAR, SPECIAL]
+    assert (await client.get(USER_URL, headers=SECOND)).json()['available'] == []
+    assert await _balance(sessions, 1) == 300000
+    async with service.squad_write_guard('1001', [REGULAR, SPECIAL, PRIVATE]) as merged:
+        assert merged == [REGULAR, SPECIAL]
+
+    await _set_base_end(sessions, 1, short_end)
+    await _due(sessions, lease_id)
+    await service.process_due_leases()
+    assert panel.members['1001'] == [REGULAR, SPECIAL, PRIVATE]
+    assert (await client.get(USER_URL, headers=FIRST)).json()['lease']['expires_at'] == active['expires_at']
+    assert await _balance(sessions, 1) == 300000
+    result = await client.post(
+        f'{USER_URL}/leases/{lease_id}/renew',
+        headers=FIRST,
+        json={'price_kopeks': stock['price_kopeks'], 'request_key': str(uuid4())},
+    )
+    assert result.status_code == 200
+    assert result.json()['server']['name'] == 'NL renamed'
+    assert (
+        datetime.fromisoformat(result.json()['expires_at'])
+        == datetime.fromisoformat(active['expires_at']) + service.TERM
+    )
 
 
 @pytest.mark.asyncio
@@ -380,24 +460,22 @@ async def test_manual_renewal_adds_30_days_once_without_granting_again(store):
     path = f'{USER_URL}/leases/{lease["id"]}/renew'
     payload = {'price_kopeks': 200_000, 'request_key': str(uuid4())}
     assert (await client.post(path, headers=SECOND, json=payload)).status_code == 409
+    await _set_base_end(sessions, 1, datetime.now(UTC) - timedelta(hours=1))
     result = await client.post(path, headers=FIRST, json=payload)
     assert result.status_code == 403
     assert result.json()['detail'] == 'private_renew_subscription_required'
     assert await _balance(sessions, 1) == 300000
-    async with sessions() as db:
-        await db.execute(
-            text('UPDATE subscriptions SET end_date = :until WHERE user_id = 1'),
-            {
-                'until': (datetime.now(UTC) + timedelta(days=95)).isoformat(sep=' '),
-            },
-        )
-        await db.commit()
+    await _set_base_end(sessions, 1, datetime.now(UTC) + timedelta(hours=1))
     changed = (await client.post(path, headers=FIRST, json=payload)).json()
     replay = (await client.post(path, headers=FIRST, json=payload)).json()
     assert datetime.fromisoformat(changed['expires_at']) == first_end + timedelta(days=30)
     assert replay['expires_at'] == changed['expires_at']
     assert len(panel.writes) == 1
     assert await _balance(sessions, 1) == 100000
+    assert [entry.args for entry in panel.notice.await_args_list] == [
+        (lease['id'], 'purchase'),
+        (lease['id'], 'renewal', 200_000),
+    ]
 
 
 @pytest.mark.asyncio
