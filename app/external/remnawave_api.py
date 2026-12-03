@@ -12,7 +12,7 @@ import aiohttp
 import structlog
 
 from app.config import settings
-from app.services.metered_traffic_policy import is_metered_traffic_enabled
+from app.services.metered_traffic_policy import extract_squad_uuids, is_metered_traffic_enabled
 
 
 logger = structlog.get_logger(__name__)
@@ -706,6 +706,8 @@ class RemnaWaveAPI:
         description: str | None = None,
         tag: str | None = None,
         active_internal_squads: list[str] | None = None,
+        *,
+        current_traffic_state: RemnaWaveUser | None = None,
     ) -> RemnaWaveUser:
         identifier_field = 'id' if _is_numeric_identifier(uuid) else 'uuid'
         identifier_value: str | int = int(uuid) if identifier_field == 'id' else uuid
@@ -738,20 +740,40 @@ class RemnaWaveAPI:
         if active_internal_squads is not None:
             data['activeInternalSquads'] = active_internal_squads
 
+        if active_internal_squads is not None and settings.DEDICATED_SERVERS_ENABLED:
+            from app.services.dedicated_server_service import squad_write_guard
+
+            async with squad_write_guard(uuid, active_internal_squads) as squads:
+                data['activeInternalSquads'] = squads
+                return await self._patch_user(uuid, data, identifier_field, current_traffic_state)
+        return await self._patch_user(uuid, data, identifier_field, current_traffic_state)
+
+    async def _patch_user(
+        self,
+        uuid: str,
+        data: dict[str, Any],
+        identifier_field: str,
+        current_traffic_state: RemnaWaveUser | None,
+    ) -> RemnaWaveUser:
+        # Compare the final payload after the write guard has added any valid
+        # private lease squad. An identical PATCH still emits user.modified.
+        if (
+            current_traffic_state is not None
+            and current_traffic_state.uuid == uuid
+            and data.keys() == {identifier_field, 'activeInternalSquads', 'trafficLimitBytes', 'trafficLimitStrategy'}
+            and set(data['activeInternalSquads'])
+            == set(extract_squad_uuids(current_traffic_state.active_internal_squads))
+            and data['trafficLimitBytes'] == current_traffic_state.traffic_limit_bytes
+            and data['trafficLimitStrategy'] == current_traffic_state.traffic_limit_strategy.value
+        ):
+            return current_traffic_state
         logger.info(
             'PATCH /api/users payload',
             uuid=uuid,
             hwidDeviceLimit=data.get('hwidDeviceLimit'),
             status=data.get('status'),
         )
-        if active_internal_squads is not None and settings.DEDICATED_SERVERS_ENABLED:
-            from app.services.dedicated_server_service import squad_write_guard
-
-            async with squad_write_guard(uuid, active_internal_squads) as squads:
-                data['activeInternalSquads'] = squads
-                response = await self._make_request('PATCH', '/api/users', data)
-        else:
-            response = await self._make_request('PATCH', '/api/users', data)
+        response = await self._make_request('PATCH', '/api/users', data)
         user = self._parse_user(response['response'])
         logger.info(
             'PATCH /api/users response',

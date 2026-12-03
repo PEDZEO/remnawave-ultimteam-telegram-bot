@@ -281,6 +281,7 @@ async def test_monitor_renews_exhausted_subscription_and_restores_only_its_speci
         traffic_limit_bytes=0,
         traffic_limit_strategy=TrafficLimitStrategy.NO_RESET,
         active_internal_squads=[STANDARD, SPECIAL],
+        current_traffic_state=panel,
     )
     db.commit.assert_awaited_once()
 

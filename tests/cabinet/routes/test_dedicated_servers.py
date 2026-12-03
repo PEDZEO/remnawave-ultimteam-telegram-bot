@@ -21,7 +21,7 @@ from app.cabinet.routes import dedicated_servers
 from app.database.crud.server_squad import get_all_server_squads
 from app.database.dedicated_servers import DedicatedServer, DedicatedServerLease
 from app.database.models import ServerSquad, Transaction, User
-from app.external.remnawave_api import RemnaWaveAPI, RemnaWaveAPIError, UserStatus
+from app.external.remnawave_api import RemnaWaveAPI, RemnaWaveAPIError, TrafficLimitStrategy, UserStatus
 from app.services import dedicated_server_service as service
 from app.services.permission_service import PermissionService
 
@@ -533,6 +533,49 @@ async def test_manual_renewal_adds_30_days_once_without_granting_again(store):
         (lease['id'], 'purchase'),
         (lease['id'], 'renewal', 200_000),
     ]
+
+
+@pytest.mark.asyncio
+async def test_metered_reconcile_skips_identical_patch_with_paid_private_squad(store, monkeypatch):
+    client, _sessions, panel = store
+    stock = await _add(client)
+    assert (await _buy(client, stock)).status_code == 202
+    await service.process_due_leases()
+    current = await panel.get_dedicated_user('1001')
+    current.uuid = '1001'
+    current.traffic_limit_bytes = 0
+    current.traffic_limit_strategy = TrafficLimitStrategy.NO_RESET
+    api = object.__new__(RemnaWaveAPI)
+    send = AsyncMock(return_value={'response': {}})
+    monkeypatch.setattr(api, '_make_request', send)
+    new_state = SimpleNamespace(hwid_device_limit=None)
+    monkeypatch.setattr(api, '_parse_user', lambda _response: new_state)
+
+    async def reconcile(squads: list[str]):
+        return await api.update_user(
+            uuid='1001',
+            traffic_limit_bytes=0,
+            traffic_limit_strategy=TrafficLimitStrategy.NO_RESET,
+            active_internal_squads=squads,
+            current_traffic_state=current,
+        )
+
+    for _ in range(3):
+        assert await reconcile([SPECIAL, REGULAR]) is current
+    send.assert_not_awaited()
+
+    assert await reconcile([REGULAR]) is new_state
+    send.assert_awaited_once_with(
+        'PATCH',
+        '/api/users',
+        {
+            'id': 1001,
+            'trafficLimitBytes': 0,
+            'trafficLimitStrategy': 'NO_RESET',
+            'activeInternalSquads': [REGULAR, PRIVATE],
+        },
+    )
+    assert [item.args[1] for item in panel.notice.await_args_list] == ['purchase']
 
 
 @pytest.mark.asyncio

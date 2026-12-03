@@ -594,13 +594,14 @@ class MeteredTrafficService:
                 )
 
                 if needs_reconcile:
-                    await api.update_user(
+                    updated_panel_user = await api.update_user(
                         uuid=panel_user.uuid,
                         traffic_limit_bytes=0,
                         traffic_limit_strategy=TrafficLimitStrategy.NO_RESET,
                         active_internal_squads=desired_squads,
+                        current_traffic_state=panel_user,
                     )
-                    result['reconciled'] = True
+                    result['reconciled'] = updated_panel_user is not panel_user
 
                 if panel_user.status == UserStatus.LIMITED:
                     await api.enable_user(panel_user.uuid)
@@ -658,15 +659,16 @@ class MeteredTrafficService:
                     traffic_limit_bytes=0,
                     traffic_limit_strategy=TrafficLimitStrategy.NO_RESET,
                     active_internal_squads=desired_squads,
+                    current_traffic_state=panel_user,
                 )
-                if transition_restored:
+                result['reconciled'] = updated_panel_user is not panel_user
+                if transition_restored and result['reconciled']:
                     rebase_metered_counter(
                         subscription,
                         panel_counter_bytes=updated_panel_user.used_traffic_bytes,
                         sampled_at=update_started_at,
                         panel_reset_at=updated_panel_user.last_traffic_reset_at,
                     )
-                result['reconciled'] = True
 
             if panel_user.status == UserStatus.LIMITED:
                 await api.enable_user(panel_user.uuid)
