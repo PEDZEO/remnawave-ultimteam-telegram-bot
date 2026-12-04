@@ -487,11 +487,19 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> b
             expected_hosts=set(server.host_ids),
         )
     except PrivateServerError as exc:
+        if lease.status == 'active':
+            # A stock check is not proof that a paid lease ended. Keep its
+            # reservation and existing membership; never grant against invalid stock.
+            retry_delay = RETRY_DELAY if exc.status == 503 else AUDIT_DELAY
+            lease.next_attempt_at = min(now + retry_delay, lease.expires_at, base_until, panel.expire_at)
+            logger.warning('Paid private server validation deferred', lease_id=lease.id, reason=exc.code)
+            await db.commit()
+            return False
         if exc.status == 503:
             raise
-        # Invalid or repurposed stock cannot be re-sold.
+        # Invalid stock must not be granted to a pending purchase or re-sold.
         server.enabled = False
-        lease.refund_required = lease.status == 'pending'
+        lease.refund_required = True
         lease.status = 'revoking'
         await db.commit()
         await advance_lease(db, api, lease_id)

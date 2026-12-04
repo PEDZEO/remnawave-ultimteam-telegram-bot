@@ -457,6 +457,53 @@ async def test_multiple_hosts_sold_once_preserve_others_and_expire(store):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('already_has_access', [True, False])
+async def test_paid_lease_survives_invalid_stock_and_recovers_without_another_purchase(
+    store, monkeypatch, already_has_access
+):
+    client, sessions, panel = store
+    stock = await _add(client)
+    purchase = await _buy(client, stock)
+    assert purchase.status_code == 202
+    await service.process_due_leases()
+    active = (await client.get(USER_URL, headers=FIRST)).json()['lease']
+    assert active['status'] == 'active'
+
+    if not already_has_access:
+        panel.members['1001'].remove(PRIVATE)
+    initial_squads = panel.members['1001'].copy()
+    issued_writes = len(panel.writes)
+    get_hosts = panel.get_hosts
+
+    async def with_disabled_host():
+        hosts = await get_hosts()
+        next(item for item in hosts if item['uuid'] == HOSTS[0])['isDisabled'] = True
+        return hosts
+
+    monkeypatch.setattr(panel, 'get_hosts', with_disabled_host)
+    for _ in range(2):
+        await _due(sessions, active['id'])
+        await service.process_due_leases()
+        assert (await client.get(USER_URL, headers=FIRST)).json()['lease'] == active
+        assert (await client.get(USER_URL, headers=SECOND)).json()['available'] == []
+        assert panel.members['1001'] == initial_squads
+        assert len(panel.writes) == issued_writes
+        async with sessions() as db:
+            lease = await db.get(DedicatedServerLease, active['id'])
+            assert lease.next_attempt_at > datetime.now(UTC)
+
+    monkeypatch.setattr(panel, 'get_hosts', get_hosts)
+    await _due(sessions, active['id'])
+    await service.process_due_leases()
+    assert (await client.get(USER_URL, headers=FIRST)).json()['lease'] == active
+    assert panel.members['1001'] == [REGULAR, SPECIAL, PRIVATE]
+    assert len(panel.writes) == issued_writes + int(not already_has_access)
+    assert [item.args[1] for item in panel.notice.await_args_list] == ['purchase']
+    async with sessions() as db:
+        assert list(await db.scalars(select(Transaction.amount_kopeks))) == [-200000]
+
+
+@pytest.mark.asyncio
 async def test_panel_timeout_after_grant_then_deadline_refunds_only_after_revoke(store):
     client, sessions, panel = store
     stock = await _add(client)
