@@ -21,6 +21,7 @@ from app.database.crud.user import (
     create_user_no_commit,
     get_user_by_telegram_id,
 )
+from app.database.dedicated_servers import DedicatedServer
 from app.database.models import (
     ServerSquad,
     Subscription,
@@ -35,7 +36,11 @@ from app.external.remnawave_api import (
     TrafficLimitStrategy,
     UserStatus,
 )
-from app.services.metered_traffic_policy import is_metered_traffic_enabled, panel_traffic_limit_bytes
+from app.services.metered_traffic_policy import (
+    extract_squad_uuids,
+    is_metered_traffic_enabled,
+    panel_traffic_limit_bytes,
+)
 from app.utils.subscription_utils import (
     resolve_hwid_device_limit_for_payload,
 )
@@ -43,6 +48,13 @@ from app.utils.timezone import get_local_timezone
 
 
 logger = structlog.get_logger(__name__)
+
+
+async def _private_stock_squads(db: AsyncSession) -> frozenset[str]:
+    if not settings.DEDICATED_SERVERS_ENABLED:
+        return frozenset()
+    # Include disabled listings: their membership is still handled separately.
+    return frozenset(await db.scalars(select(DedicatedServer.squad_uuid)))
 
 
 def _get_user_traffic_bytes(panel_user: dict[str, Any]) -> int:
@@ -1253,6 +1265,7 @@ class RemnaWaveService:
     async def sync_users_from_panel(self, db: AsyncSession, sync_type: str = 'all') -> dict[str, int]:
         try:
             stats = {'created': 0, 'updated': 0, 'errors': 0, 'deleted': 0}
+            private_squads = await _private_stock_squads(db)
 
             logger.info('🔄 Начинаем синхронизацию типа', sync_type=sync_type)
 
@@ -1407,13 +1420,17 @@ class RemnaWaveService:
                             )
 
                             if is_created:
-                                await self._create_subscription_from_panel_data(db, db_user, panel_user)
+                                await self._create_subscription_from_panel_data(
+                                    db, db_user, panel_user, private_squads=private_squads
+                                )
                                 stats['created'] += 1
                                 logger.info('✅ Создан пользователь с подпиской', telegram_id=telegram_id)
                             else:
                                 # Обновляем данные существующего пользователя
                                 # Но теперь мы уже загрузили подписку с пользователем, нет необходимости перезагружать
-                                await self._update_subscription_from_panel_data(db, db_user, panel_user)
+                                await self._update_subscription_from_panel_data(
+                                    db, db_user, panel_user, private_squads=private_squads
+                                )
                                 stats['updated'] += 1
                                 logger.info('♻️ Обновлена подписка существующего пользователя', telegram_id=telegram_id)
 
@@ -1443,9 +1460,12 @@ class RemnaWaveService:
                                 db_user,
                                 panel_user,
                                 subscription=existing_sub,
+                                private_squads=private_squads,
                             )
                         else:
-                            await self._create_subscription_from_panel_data(db, db_user, panel_user)
+                            await self._create_subscription_from_panel_data(
+                                db, db_user, panel_user, private_squads=private_squads
+                            )
 
                         stats['updated'] += 1
                         logger.debug('✅ Обновлён пользователь', telegram_id=telegram_id)
@@ -1545,9 +1565,12 @@ class RemnaWaveService:
                                     db_user,
                                     panel_user,
                                     subscription=existing_sub,
+                                    private_squads=private_squads,
                                 )
                             else:
-                                await self._create_subscription_from_panel_data(db, db_user, panel_user)
+                                await self._create_subscription_from_panel_data(
+                                    db, db_user, panel_user, private_squads=private_squads
+                                )
 
                             stats['updated'] += 1
                             logger.debug('📧 Обновлен email-пользователь', panel_email=panel_email)
@@ -1752,7 +1775,9 @@ class RemnaWaveService:
             logger.error('❌ Критическая ошибка синхронизации пользователей', error=e)
             return {'created': 0, 'updated': 0, 'errors': 1, 'deleted': 0}
 
-    async def _create_subscription_from_panel_data(self, db: AsyncSession, user, panel_user):
+    async def _create_subscription_from_panel_data(
+        self, db: AsyncSession, user, panel_user, *, private_squads: frozenset[str]
+    ):
         try:
             from app.database.crud.subscription import create_subscription_no_commit
             from app.database.models import SubscriptionStatus
@@ -1779,14 +1804,11 @@ class RemnaWaveService:
             used_traffic_bytes = _get_user_traffic_bytes(panel_user)
             traffic_used_gb = 0.0 if is_metered_traffic_enabled() else used_traffic_bytes / (1024**3)
 
-            active_squads = panel_user.get('activeInternalSquads', [])
-            squad_uuids = []
-            if isinstance(active_squads, list):
-                for squad in active_squads:
-                    if isinstance(squad, dict) and 'uuid' in squad:
-                        squad_uuids.append(squad['uuid'])
-                    elif isinstance(squad, str):
-                        squad_uuids.append(squad)
+            squad_uuids = [
+                squad
+                for squad in extract_squad_uuids(panel_user.get('activeInternalSquads'))
+                if squad not in private_squads
+            ]
 
             subscription_data = {
                 'user_id': user.id,
@@ -1841,6 +1863,7 @@ class RemnaWaveService:
         user,
         panel_user,
         *,
+        private_squads: frozenset[str],
         subscription=None,
     ):
         try:
@@ -1851,7 +1874,7 @@ class RemnaWaveService:
                 subscription = await get_subscription_by_user_id(db, user.id)
 
             if not subscription:
-                await self._create_subscription_from_panel_data(db, user, panel_user)
+                await self._create_subscription_from_panel_data(db, user, panel_user, private_squads=private_squads)
                 return
 
             # Skip if recently updated by webhook (prevent stale data overwrite)
@@ -1990,14 +2013,11 @@ class RemnaWaveService:
             if panel_crypto_link and subscription.subscription_crypto_link != panel_crypto_link:
                 subscription.subscription_crypto_link = panel_crypto_link
 
-            active_squads = panel_user.get('activeInternalSquads', [])
-            squad_uuids = []
-            if isinstance(active_squads, list):
-                for squad in active_squads:
-                    if isinstance(squad, dict) and 'uuid' in squad:
-                        squad_uuids.append(squad['uuid'])
-                    elif isinstance(squad, str):
-                        squad_uuids.append(squad)
+            squad_uuids = [
+                squad
+                for squad in extract_squad_uuids(panel_user.get('activeInternalSquads'))
+                if squad not in private_squads
+            ]
 
             current_squads = set(subscription.connected_squads or [])
             new_squads = set(squad_uuids)
@@ -2675,6 +2695,7 @@ class RemnaWaveService:
     async def sync_subscription_statuses(self, db: AsyncSession) -> dict[str, int]:
         try:
             stats = {'updated': 0, 'errors': 0, 'checked': 0}
+            private_squads = await _private_stock_squads(db)
 
             logger.info('🔄 Начинаем синхронизацию статусов подписок...')
 
@@ -2749,6 +2770,7 @@ class RemnaWaveService:
                                 user,
                                 panel_user,
                                 subscription=subscription,
+                                private_squads=private_squads,
                             )
                             stats['updated'] += 1
                         elif subscription.status != SubscriptionStatus.DISABLED.value:
