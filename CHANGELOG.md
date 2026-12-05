@@ -1,5 +1,28 @@
 # Changelog
 
+## [3.28.0](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/compare/v3.27.0...v3.28.0) (2026-12-05)
+
+
+### New Features
+
+* align private server titles and send purchase receipts ([8cc2bb1](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/8cc2bb1ebd5a3354ca36635cc65755a2738eb06f))
+* **bot:** add private subscription widget ([d841d53](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/d841d53b913991ba1602ae0c6488c6cc4b6ac896))
+* **cabinet:** persist Antarctic accounts and top-ups ([5e78997](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/5e7899797b9fdca31d9f8c7cf90656a6e66385f9))
+* **cabinet:** sell and renew isolated private server squads ([761b156](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/761b156cf7aa0ae34b8476ea78f6bc6b61c4fd03))
+* derive private server name from its group ([1b16c65](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/1b16c6582c2a6bd61b9a0a54e42d52feacfa8894))
+* edit private server storefront labels ([eb3188d](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/eb3188da9c12d19eab8aba7fd99cb6eea4ca2376))
+* provision VPN after Antarctic Wallet payments ([60c4735](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/60c47354622717f8296932fc27e9e9b1ccbe43ee))
+
+
+### Bug Fixes
+
+* **admin:** delete migrated user accounts ([3da7545](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/3da754572bd5533a5d40bea49324364bbebdd9f1))
+* **bot:** harden payments, websocket recovery and admin notifications ([b60ac16](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/b60ac166db4cc19e4ad6664376ef2349df6e07cb))
+* **bot:** open the subscription widget from the cabinet menu ([60651bb](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/60651bbec32519f09c135e6cf02bacb63f04985c))
+* **deps:** update audited production dependencies ([85de2f0](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/85de2f0ab5d0a36524083f2483e6f1ef5f2628a9))
+* **referral:** expose Telegram invite link ([c3751d4](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/c3751d425681608c200e29bb00c32f0437fa121d))
+* **traffic:** renew monthly squad quotas without accumulated debt ([6f9cb51](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/commit/6f9cb51cd4ada7a2d46f7776aebf3bf2e298a14c))
+
 ## [3.27.0](https://github.com/PEDZEO/remnawave-ultimteam-telegram-bot/compare/v3.26.2...v3.27.0) (2026-08-30)
 
 
