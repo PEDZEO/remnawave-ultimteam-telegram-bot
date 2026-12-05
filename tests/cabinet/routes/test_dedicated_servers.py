@@ -457,6 +457,48 @@ async def test_multiple_hosts_sold_once_preserve_others_and_expire(store):
 
 
 @pytest.mark.asyncio
+async def test_configured_owner_test_access_survives_sync_and_ends_with_lease(store, monkeypatch):
+    client, sessions, panel = store
+    stock = await _add(client)
+    purchase = await _buy(client, stock)
+    assert purchase.status_code == 202
+    lease_id = purchase.json()['id']
+    await service.process_due_leases()
+    active = (await client.get(USER_URL, headers=FIRST)).json()['lease']
+    assert active['status'] == 'active'
+
+    monkeypatch.setattr(service.settings, 'DEDICATED_SERVER_TEST_LEASE_ID', lease_id)
+    monkeypatch.setattr(service.settings, 'DEDICATED_SERVER_TEST_PANEL_USER_ID', 5)
+    panel.members['5'] = [REGULAR, PRIVATE]
+    async with service.squad_write_guard('5', [REGULAR]) as merged:
+        assert merged == [REGULAR, PRIVATE]
+    async with service.squad_write_guard('1002', [REGULAR, PRIVATE]) as merged:
+        assert merged == [REGULAR]
+
+    async with sessions() as db:
+        assert set(await service.validate_stock(db, panel, PRIVATE, is_member=True, test_panel_user='5')) == set(
+            HOSTS[:2]
+        )
+        panel.members['1002'].append(PRIVATE)
+        with pytest.raises(service.PrivateServerError, match='private_squad_occupied'):
+            await service.validate_stock(db, panel, PRIVATE, is_member=True, test_panel_user='5')
+        panel.members['1002'].remove(PRIVATE)
+
+    await _due(sessions, lease_id)
+    await service.process_due_leases()
+    assert (await client.get(USER_URL, headers=FIRST)).json()['lease'] == active
+    assert panel.members['1001'] == [REGULAR, SPECIAL, PRIVATE]
+    assert panel.members['5'] == [REGULAR, PRIVATE]
+
+    await _due(sessions, lease_id, expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    await service.process_due_leases()
+    assert panel.members['1001'] == [REGULAR, SPECIAL]
+    assert panel.members['5'] == [REGULAR]
+    assert await _balance(sessions, 1) == 300000
+    assert (await client.get(USER_URL, headers=SECOND)).json()['available']
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('already_has_access', [True, False])
 async def test_paid_lease_survives_invalid_stock_and_recovers_without_another_purchase(
     store, monkeypatch, already_has_access

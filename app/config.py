@@ -29,6 +29,9 @@ logger = structlog.get_logger(__name__)
 class Settings(BaseSettings):
     BOT_TOKEN: str
     DEDICATED_SERVERS_ENABLED: bool = False
+    # Optional operator membership for one paid lease, addressed by the numeric Panel user ID.
+    DEDICATED_SERVER_TEST_LEASE_ID: int | None = Field(default=None, gt=0)
+    DEDICATED_SERVER_TEST_PANEL_USER_ID: int | None = Field(default=None, gt=0)
     BOT_USERNAME: str | None = None
     ADMIN_IDS: str = ''
     ADMIN_EMAILS: str = ''  # Comma-separated admin emails for email-only users

@@ -133,13 +133,17 @@ async def validate_stock(
     *,
     is_member: bool = False,
     expected_hosts: set[str] | None = None,
+    test_panel_user: str | None = None,
 ) -> dict[str, str]:
     squads = await api.get_internal_squads()
     squad = next((item for item in squads if item.uuid == squad_uuid), None)
     if not squad or not squad.inbounds:
         raise PrivateServerError('private_missing_squad')
     if squad.members_count > int(is_member):
-        raise PrivateServerError('private_squad_occupied')
+        tester = await api.get_dedicated_user(test_panel_user) if test_panel_user else None
+        tester_is_member = tester is not None and squad_uuid in squad_ids(tester.active_internal_squads)
+        if not tester_is_member or squad.members_count != int(is_member) + 1:
+            raise PrivateServerError('private_squad_occupied')
     inbounds = {item.uuid for item in squad.inbounds}
     if any(item.uuid != squad_uuid and inbounds.intersection(x.uuid for x in item.inbounds) for item in squads):
         raise PrivateServerError('private_shared_inbound')
@@ -399,12 +403,28 @@ async def _detach_private_squad(api: RemnaWaveAPI, panel_user: str, squad: str, 
             raise PrivateServerError('private_revocation_unconfirmed', 503)
 
 
+def _test_panel_user(lease: DedicatedServerLease) -> str | None:
+    user_id = settings.DEDICATED_SERVER_TEST_PANEL_USER_ID
+    if user_id and lease.id == settings.DEDICATED_SERVER_TEST_LEASE_ID and str(user_id) != lease.panel_user:
+        return str(user_id)
+    return None
+
+
+async def _detach_test_user(api: RemnaWaveAPI, lease: DedicatedServerLease, squad: str) -> None:
+    test_user = _test_panel_user(lease)
+    if test_user is not None:
+        panel = await api.get_dedicated_user(test_user)
+        if panel is not None:
+            await _detach_private_squad(api, test_user, squad, squad_ids(panel.active_internal_squads))
+
+
 async def _revoke(db: AsyncSession, api: RemnaWaveAPI, lease: DedicatedServerLease, server: DedicatedServer):
     panel_user = await api.get_dedicated_user(lease.panel_user)
     if panel_user is not None:
         await _detach_private_squad(
             api, lease.panel_user, server.squad_uuid, squad_ids(panel_user.active_internal_squads)
         )
+    await _detach_test_user(api, lease, server.squad_uuid)
     squad = await api.get_internal_squad_by_uuid(server.squad_uuid)
     if not squad or squad.members_count:
         # Never offer the inventory again when panel ownership is uncertain.
@@ -470,6 +490,7 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> b
         if lease.status == 'active':
             # Pause only access. Preserve the reservation, wallet and original paid end date.
             await _detach_private_squad(api, lease.panel_user, server.squad_uuid, current)
+            await _detach_test_user(api, lease, server.squad_uuid)
             lease.next_attempt_at = min(now + PAUSED_AUDIT_DELAY, lease.expires_at)
             await db.commit()
         else:
@@ -485,6 +506,7 @@ async def advance_lease(db: AsyncSession, api: RemnaWaveAPI, lease_id: int) -> b
             server.squad_uuid,
             is_member=server.squad_uuid in current,
             expected_hosts=set(server.host_ids),
+            test_panel_user=_test_panel_user(lease) if lease.status == 'active' else None,
         )
     except PrivateServerError as exc:
         if lease.status == 'active':
@@ -531,8 +553,9 @@ async def squad_write_guard(identifier: str | None, desired: list[str]) -> Async
         return
     now = datetime.now(UTC)
     async with AsyncSessionLocal() as db:
-        assigned = None
+        assigned = []
         row = None
+        test_row = None
         if identifier is not None:
             owned = await db.execute(
                 select(DedicatedServerLease, DedicatedServer.squad_uuid)
@@ -554,12 +577,31 @@ async def squad_write_guard(identifier: str | None, desired: list[str]) -> Async
                     and lease.expires_at > now
                     and await active_paid_subscription_end(db, lease.user_id, now)
                 ):
-                    assigned = private_squad
+                    assigned.append(private_squad)
+            test_user_id = settings.DEDICATED_SERVER_TEST_PANEL_USER_ID
+            if test_user_id and identifier == str(test_user_id) and settings.DEDICATED_SERVER_TEST_LEASE_ID:
+                tested = await db.execute(
+                    select(DedicatedServerLease, DedicatedServer.squad_uuid)
+                    .join(DedicatedServer, DedicatedServer.id == DedicatedServerLease.server_id)
+                    .where(
+                        DedicatedServerLease.id == settings.DEDICATED_SERVER_TEST_LEASE_ID,
+                        DedicatedServerLease.status == 'active',
+                        DedicatedServerLease.expires_at > now,
+                    )
+                    .with_for_update(of=DedicatedServerLease)
+                )
+                test_row = tested.first()
+                if test_row:
+                    lease, private_squad = test_row
+                    if _test_panel_user(lease) == identifier:
+                        async with RemnaWaveService().get_api_client() as api:
+                            panel = await api.get_dedicated_user(identifier)
+                        if panel is not None and private_squad in squad_ids(panel.active_internal_squads):
+                            assigned.append(private_squad)
         managed = set(await db.scalars(select(DedicatedServer.squad_uuid)))
         merged = [item for item in desired if item not in managed]
-        if assigned is not None:
-            merged.append(assigned)
-        if row is None:
+        merged.extend(assigned)
+        if row is None and test_row is None:
             await db.rollback()
         yield list(dict.fromkeys(merged))
 
